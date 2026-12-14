@@ -1,0 +1,28 @@
+# 数据库、备份、统计和运行日志
+*.db*
+*.sqlite*
+*.bak*
+*.csv
+*.log
+dashboard.html
+civ_names.json
+shots/
+samples/
+
+# 只提交经过筛选的测试区域，禁止跟踪原始截图
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+*.png
+*.zip
+*.env
+.env.*
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

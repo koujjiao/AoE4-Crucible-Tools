@@ -1,0 +1,5 @@
+rapidocr-onnxruntime==1.2.3
+opencv-python
+numpy
+mss
+pynput

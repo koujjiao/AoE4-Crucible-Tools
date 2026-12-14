@@ -1,0 +1,194 @@
+"""离线测试。真实截图检查识别，模拟时钟与输入检查操作顺序，不发送键鼠事件。"""
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import vision as V
+from screen import ImageSource
+from talent_loop import TalentLoop, StopLoop, GameControls
+
+
+def load_frame(name):
+    """仅还原测试必需的区域，未采集的区域留黑。不读取任何个人游戏记录。"""
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    with np.load(Path(__file__).parent / "fixtures" / f"{name}.npz", allow_pickle=False) as regions:
+        for key, pixels in regions.items():
+            x, y = map(int, key[1:].split("_"))
+            h, w = pixels.shape[:2]
+            frame[y:y+h, x:x+w] = pixels
+    return frame
+
+
+class Frames(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ocr = V.OCR()
+
+    def frame(self, name):
+        src = ImageSource()
+        src.set(load_frame(name))
+        return src
+
+    def test_start(self):
+        for name, expected in [("lobby", (2266, 1156)), ("loaded", (313, 928)), ("start", (314, 1133))]:
+            pos = V.start_button(self.frame(name), self.ocr)
+            self.assertLess(max(abs(a-b) for a, b in zip(pos, expected)), 5)
+
+    def test_cards(self):
+        for name, count in [("single", 1), ("restart_open", 3), ("menu_mastery", 0),
+                            ("ingame", 0), ("result", 0), ("garrison", 0)]:
+            src = self.frame(name)
+            self.assertEqual(V.card_count(src, self.ocr), count)
+            self.assertIsNone(V.start_button(src, self.ocr))
+
+    def test_garrison(self):
+        src = self.frame("garrison")
+        self.assertIn("7/15", self.ocr.text(src.grab(V.GARRISON)))
+        self.assertFalse(V.bronze_reached("", self.ocr.text(src.grab(V.BRONZE_TASKS))))
+
+    def test_result(self):
+        self.assertGreater(V.result_score(self.frame("result").grab(V.RESULT_BTN_SEARCH)), 0.6)
+        self.assertLess(V.result_score(self.frame("ingame").grab(V.RESULT_BTN_SEARCH)), 0.3)
+
+    def test_medal_and_menu(self):
+        notice = self.ocr.text(self.frame("bronze").grab(V.BRONZE_NOTICE))
+        self.assertTrue(V.bronze_reached(notice, ""))
+        for name in ("bronze_tasks", "bronze_ii"):
+            tasks = self.ocr.text(self.frame(name).grab(V.BRONZE_TASKS))
+            self.assertTrue(V.bronze_reached("", tasks))
+        self.assertIn("结束游戏", self.ocr.text(self.frame("menu").grab(V.END_BUTTON)))
+        self.assertIn("结束游戏", self.ocr.text(self.frame("confirm").grab(V.END_QUESTION)))
+        victory = self.frame("custom_result")
+        self.assertIn("胜利", self.ocr.text(victory.grab(V.RESULT_OUTCOME)))
+        self.assertGreater(V.result_score(victory.grab(V.RESULT_BTN_SEARCH)), 0.6)
+
+    def test_replay_two_rounds(self):
+        """按真实截图走两次完整流程。模拟第二局直接读条且错过中央铜牌提示。"""
+        src = self.frame("lobby")
+        game = FakeGame()
+        screens = iter(["loaded", "single", "garrison", "bronze", "menu", "confirm", "custom_result",
+                        "loaded", "single", "garrison", "bronze_tasks", "menu", "confirm", "custom_result"])
+
+        def advance():
+            src.set(self.frame(next(screens)).img)
+
+        def click(pos, right=False):
+            FakeGame.click(game, pos, right)
+            advance()
+
+        game.click = click
+        game.escape = advance
+        TalentLoop(src, self.ocr, game, lambda: game.time).run(2)
+        self.assertIsNone(next(screens, None))
+        self.assertEqual(game.events.count(("左键", (323, 1312))), 1)
+        self.assertEqual(game.events.count(("右键", V.TOWN_CENTER)), 2)
+        self.assertEqual(game.events.count(("左键", V.END_YES)), 2)
+
+
+class FakeGame:
+    def __init__(self):
+        self.time = 0
+        self.events = []
+
+    def check(self):
+        pass
+
+    def sleep(self, t):
+        self.time += t
+
+    def click(self, pos, right=False):
+        self.events.append(("右键" if right else "左键", pos))
+
+    def drag(self, start, end):
+        self.events.append(("框选", start, end))
+
+    def escape(self):
+        self.events.append("暂停")
+
+    def grab(self, area):
+        return area
+
+    def text(self, area):
+        return self.data.get(area, "")
+
+
+class Flow(unittest.TestCase):
+    def setUp(self):
+        self.game = g = FakeGame()
+        self.loop = TalentLoop(g, g, g, lambda: g.time)
+        g.data = {V.TIMER: "04:29", V.BRONZE_NOTICE: "青铜I：2400",
+                  V.END_BUTTON: "结束游戏", V.END_QUESTION: "确定要结束游戏吗？",
+                  V.RESULT_OUTCOME: "胜利"}
+
+    def test_two_rounds(self):
+        # 首局点两次开始、单卡接三选一。下一局直接进单卡，完成后停在结算页。
+        with patch.object(V, "card_count", side_effect=[0, 0, 1, 3, 3, 1]), \
+             patch.object(V, "start_button", side_effect=[(2266, 1156), (313, 928)]), \
+             patch.object(V, "title_score", side_effect=[1, 0, 0]), \
+             patch.object(self.loop, "result", side_effect=[False, True, True, False, False, True, True]), \
+             patch.object(self.loop, "read", side_effect=lambda area: next(times) if area == V.TIMER else self.game.text(area)):
+            times = iter(["00:02", "04:29", "00:03", "04:33"])
+            self.loop.run(2)
+        pick = ("左键", (1280, 825))
+        tail = [("框选", *V.UNIT_BOX), ("右键", V.TOWN_CENTER), "暂停",
+                ("左键", (1280, 884)), ("左键", V.END_YES)]
+        self.assertEqual(self.game.events, [("左键", (2266, 1156)), ("左键", (313, 928)), pick, pick]
+                         + tail + [("左键", (323, 1312)), pick] + tail)
+
+    def test_no_medal(self):
+        self.game.data[V.BRONZE_NOTICE] = ""
+        self.game.data[V.BRONZE_TASKS] = "青铜 I：2400"
+        with patch.object(self.loop, "result", return_value=False), self.assertRaises(StopLoop):
+            self.loop.finish()
+        self.assertEqual(self.game.events, [])
+        self.assertTrue(V.bronze_reached("", "青铜I:2,400 青铜II:2,800"))
+
+    def test_deselect_then_escape(self):
+        # 选中奇观时第一次 Esc 只取消选中。
+        self.game.data[V.END_BUTTON] = ""
+        def key():
+            self.game.events.append("暂停")
+            if len(self.game.events) == 2:
+                self.game.data[V.END_BUTTON] = "结束游戏"
+        self.game.escape = key
+        with patch.object(self.loop, "result", side_effect=[False, True, True]):
+            self.loop.finish()
+        self.assertEqual(self.game.events, ["暂停", "暂停", ("左键", (1280, 884)), ("左键", V.END_YES)])
+
+    def test_resume_only_after_medal(self):
+        self.game.data[V.BRONZE_TASKS] = "青铜 I：2400"
+        with self.assertRaises(StopLoop):
+            self.loop.run(1, resume=True)
+        self.assertEqual(self.game.events, [])
+        self.game.data[V.BRONZE_TASKS] = "青铜 II：2800 青铜 III：3400"
+        with patch.object(self.loop, "result", return_value=True):
+            self.loop.run(1, resume=True)
+        self.assertEqual(self.game.events, [("左键", (1280, 884)), ("左键", V.END_YES)])
+
+    def test_other_dialog(self):
+        self.game.data[V.END_QUESTION] = "确定要重新开始吗？"
+        with patch.object(self.loop, "result", return_value=False), self.assertRaises(StopLoop):
+            self.loop.finish()
+        self.assertNotIn(("左键", V.END_YES), self.game.events)
+
+    def test_loss(self):
+        self.game.data[V.RESULT_OUTCOME] = "失败"
+        with patch.object(self.loop, "result", return_value=True), self.assertRaises(StopLoop):
+            self.loop.finish()
+        self.assertEqual(self.game.events, [])
+
+    def test_release_on_stop(self):
+        events = []
+        self.game.press, self.game.release = events.append, events.append
+        with self.assertRaises(StopLoop), GameControls.held(self.game, self.game, "鼠标左键"):
+            raise StopLoop("切出")
+        self.assertEqual(events, ["鼠标左键", "鼠标左键"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
