@@ -68,6 +68,7 @@ class TalentLoop:
             if found:
                 return found
             self.controls.sleep(interval)
+        self.controls.check()
         self.sample("timeout")
         raise StopLoop(f"等待{label}超时，请检查当前画面和游戏设定")
 
@@ -266,9 +267,11 @@ class GameControls:
         if not self.hwnd or not is_game(pid.value):
             raise StopLoop("请切到帝国时代4再按 F8")
         self.pid = pid.value
+        self.last_check = time.monotonic()
 
     def wait_foreground(self):
-        log.info("游戏离开前台，暂停操作。切回原窗口自动继续，F10 停止")
+        log.info("暂停操作，等待游戏回到前台且鼠标静止，F10 停止")
+        last = None
         stable = 0
         while not self.stop.wait(0.1):
             pid = wintypes.DWORD()
@@ -278,8 +281,13 @@ class GameControls:
             if self.win.GetForegroundWindow() != self.hwnd or self.win.IsIconic(self.hwnd):
                 stable = 0
                 continue
+            pos = self.mouse.position
+            if pos != last:
+                stable = 0
+                last = pos
             stable += 1
             if stable >= 6:
+                self.last_check = time.monotonic()
                 log.info("游戏恢复前台，重新识别当前画面")
                 return
         raise StopLoop("已按 F10 停止")
@@ -287,6 +295,11 @@ class GameControls:
     def check(self):
         if self.stop.is_set():
             raise StopLoop("已按 F10 停止")
+        now = time.monotonic()
+        if now - self.last_check > 10:
+            log.info("检测到长时间中断，重新核对游戏画面")
+            raise FocusLost
+        self.last_check = now
         if self.hwnd != self.win.GetForegroundWindow() or self.win.IsIconic(self.hwnd):
             raise FocusLost
         origin, rect = wintypes.POINT(), wintypes.RECT()
@@ -314,7 +327,8 @@ class GameControls:
         self.mouse.position = (x, y)
         self.sleep(0.04)
         if self.mouse.position != (x, y):
-            raise StopLoop("鼠标位置发生变化")
+            log.info("鼠标位置发生变化，取消本次操作")
+            raise FocusLost
 
     @contextmanager
     def held(self, device, key):

@@ -204,6 +204,27 @@ class Flow(unittest.TestCase):
         self.assertEqual(play.call_count, 2)
         self.assertEqual(self.game.events, [(323, 1312)])
 
+    def test_sleep_gap(self):
+        from unittest.mock import Mock
+        g = self.game
+        g.stop = Mock()
+        g.stop.is_set.return_value = False
+        g.last_check = 1
+        with patch("talent_loop.time.monotonic", return_value=601), self.assertRaises(FocusLost):
+            GameControls.check(g)
+
+    def test_cursor_shift(self):
+        from unittest.mock import Mock, PropertyMock
+        g = self.game
+        g.src = Mock(mon={"left": 0, "top": 0}, sx=1, sy=1)
+        g.win = Mock()
+        g.win.WindowFromPoint.return_value = g.hwnd = 1
+        g.mouse = Mock()
+        type(g.mouse).position = PropertyMock(return_value=(10, 20))
+        with self.assertRaises(FocusLost):
+            GameControls.move(g, (323, 1312))
+        g.mouse.press.assert_not_called()
+
     def test_focus_stop(self):
         import threading
         self.game.stop = threading.Event()
@@ -214,6 +235,7 @@ class Flow(unittest.TestCase):
     def test_focus_return(self):
         from unittest.mock import Mock
         import ctypes
+        self.game.mouse = Mock(position=(100, 200))
         self.game.hwnd, self.game.pid = 2, 3
         self.game.win = win = Mock()
         self.game.stop = Mock()
