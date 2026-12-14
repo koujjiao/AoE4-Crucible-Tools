@@ -19,6 +19,10 @@ class StopLoop(Exception):
     """无法确认下一步时停止，不靠延时盲点。"""
 
 
+class LobbyReturned(Exception):
+    """上一局结算已离开，不能将其计为胜利。"""
+
+
 class FocusLost(Exception):
     """中断当前动作，先释放按键，恢复后重新识别。"""
 
@@ -42,6 +46,8 @@ class TalentLoop:
     def __init__(self, src, ocr, controls, clock=time.monotonic, samples=False):
         self.src, self.ocr, self.controls, self.clock = src, ocr, controls, clock
         self.samples = samples
+        self.result_since = None
+        self.continuous = False
         self.stage = "开局"
 
     def sample(self, name):
@@ -174,17 +180,31 @@ class TalentLoop:
 
     def settlement(self):
         self.stage = "结算"
-        self.wait("结算画面", 90, self.result)
+        def check_page():
+            if self.result():
+                return "结算"
+            if self.continuous and self.custom_lobby():
+                return "大厅"
+        if self.wait("结算画面", 90, check_page) == "大厅":
+            raise LobbyReturned
         # 按钮先于结算明细出现，给奖励动画和后台统计留足时间。
-        self.controls.sleep(9)
+        if self.result_since is None:
+            self.result_since = self.clock()
+        self.controls.sleep(max(0, 9 - (self.clock() - self.result_since)))
         self.sample("result")
         if not self.result() or "胜利" not in self.read(V.RESULT_OUTCOME):
             raise StopLoop("结算未能确认胜利，已停止连开")
+
+    def custom_lobby(self):
+        pos = V.start_button(self.src, self.ocr)
+        return bool(pos and pos[0] > V.BASE_W // 2 and "自定义" in self.read(V.START_AREAS[0]))
 
     def play(self, resume, recovering):
         self.controls.check()
         if self.stage == "结算" or (recovering and self.result()):
             return self.settlement()
+        if recovering and self.continuous and self.stage != "开局" and self.custom_lobby():
+            raise LobbyReturned
         if self.stage in ("菜单", "确认"):
             # 仅在本局已确认青铜且点击过结束按钮后，才允许接手确认框。
             if self.stage == "确认" and "结束游戏" in self.read(V.END_QUESTION):
@@ -208,8 +228,10 @@ class TalentLoop:
         self.finish(paused)
 
     def run(self, rounds, resume=False):
+        self.continuous = rounds == 0
         done = 0
         while not rounds or done < rounds:
+            self.result_since = None
             log.info("第 %d 局", done + 1)
             self.stage = "开局"
             recovering = False
@@ -228,6 +250,11 @@ class TalentLoop:
                         self.controls.sleep(1)
                         self.wait("离开上一局结算页", 30, lambda: not self.result())
                     break
+                except LobbyReturned:
+                    log.info("已回自定义大厅，上一局胜负未核实，重新识别开局")
+                    self.stage = "开局"
+                    self.result_since = None
+                    resume = recovering = False
                 except FocusLost:
                     self.controls.wait_foreground()
                     recovering = True

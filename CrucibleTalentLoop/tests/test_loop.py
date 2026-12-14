@@ -204,6 +204,24 @@ class Flow(unittest.TestCase):
         self.assertEqual(play.call_count, 2)
         self.assertEqual(self.game.events, [(323, 1312)])
 
+    def test_settlement_resume(self):
+        self.loop.result_since = 0
+        self.game.time = 8
+        with patch.object(self.loop, "result", return_value=True):
+            self.loop.settlement()
+        self.assertEqual(self.game.time, 9)
+
+    def test_return_to_custom_lobby(self):
+        self.game.data[V.START_AREAS[0]] = "自定义 开始游戏"
+        self.game.wait_foreground = lambda: None
+        with patch.object(self.loop, "opening", side_effect=[None, StopLoop("新开局")]) as opening, \
+                patch.object(self.loop, "result", side_effect=[True, True, FocusLost(), False]), \
+                patch.object(V, "start_button", return_value=(2266, 1156)), \
+                self.assertRaisesRegex(StopLoop, "新开局"):
+            self.loop.run(0)
+        self.assertEqual(opening.call_count, 2)
+        self.assertEqual(self.game.events, [])
+
     def test_sleep_gap(self):
         from unittest.mock import Mock
         g = self.game
