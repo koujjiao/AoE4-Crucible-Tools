@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import vision as V
 from screen import ImageSource
-from talent_loop import TalentLoop, StopLoop, GameControls, FocusLost
+from talent_loop import Hotkeys, wake_loop, TalentLoop, StopLoop, GameControls, FocusLost
 
 
 def load_frame(name):
@@ -221,6 +221,38 @@ class Flow(unittest.TestCase):
             self.loop.run(0)
         self.assertEqual(opening.call_count, 2)
         self.assertEqual(self.game.events, [])
+
+    def test_resident_keys(self):
+        keys = Hotkeys()
+        keys.wake(10)
+        self.assertEqual(keys.take(), 10)
+        keys.wake(10)
+        self.assertFalse(keys.start.is_set())
+        keys.down = False
+        keys.cancel()
+        self.assertTrue(keys.stop.is_set())
+        self.assertFalse(keys.quit.is_set())
+        keys.wake(12)
+        self.assertEqual(keys.take(), 12)
+        self.assertFalse(keys.stop.is_set())
+        keys.cancel(True)
+        self.assertTrue(keys.quit.is_set())
+        self.assertIsNone(keys.take())
+
+    def test_wake_result(self):
+        from types import SimpleNamespace
+        with patch.object(self.loop, "result", side_effect=[True, True, True, False]), patch.object(self.loop, "run") as run:
+            wake_loop(self.loop, SimpleNamespace(rounds=0, resume=False))
+        self.assertEqual(self.game.events, [("左键", (323, 1312))])
+        run.assert_called_once_with(0)
+
+    def test_wake_ingame(self):
+        from types import SimpleNamespace
+        self.game.data[V.BRONZE_TASKS] = "青铜 I：2400"
+        with patch.object(self.loop, "result", return_value=False), patch.object(V, "start_button", return_value=None), \
+                patch.object(V, "card_count", return_value=0), patch.object(self.loop, "run") as run:
+            wake_loop(self.loop, SimpleNamespace(rounds=0, resume=False))
+        run.assert_called_once_with(0, True)
 
     def test_sleep_gap(self):
         from unittest.mock import Mock

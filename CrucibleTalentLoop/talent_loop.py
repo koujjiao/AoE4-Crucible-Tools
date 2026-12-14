@@ -263,16 +263,17 @@ class TalentLoop:
 
 
 @contextmanager
-def active_session():
+def active_session(resident=False):
     """防止两个脚本同时操作。"""
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.restype = wintypes.HANDLE
-    handle = kernel.CreateMutexW(None, False, TALENT_MUTEX)
+    name = TALENT_MUTEX + "Resident" if resident else TALENT_MUTEX
+    handle = kernel.CreateMutexW(None, False, name)
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         if ctypes.get_last_error() == 183:
-            raise StopLoop("已有速刷脚本运行中")
+            raise StopLoop("速刷已常驻，请回游戏按 F8。要换模式请先按 Ctrl+F10 退出" if resident else "已有速刷脚本运行中")
         yield
     finally:
         kernel.CloseHandle(wintypes.HANDLE(handle))
@@ -385,6 +386,108 @@ class GameControls:
         self.sleep(0.4)
 
 
+class Hotkeys:
+    """按键线程只发送信号，主线程串行执行每一轮。"""
+    def __init__(self):
+        self.start = threading.Event()
+        self.stop = threading.Event()
+        self.quit = threading.Event()
+        self.lock = threading.Lock()
+        self.down = False
+        self.pending = None
+
+    def wake(self, hwnd):
+        with self.lock:
+            if self.down or self.quit.is_set():
+                return
+            self.down = True
+            self.pending = hwnd
+            self.stop.set()
+            self.start.set()
+
+    def cancel(self, exit_all=False):
+        with self.lock:
+            self.stop.set()
+            self.pending = None
+            self.start.clear()
+            if exit_all:
+                self.quit.set()
+                self.start.set()
+
+    def take(self):
+        with self.lock:
+            hwnd = self.pending
+            self.pending = None
+            self.start.clear()
+            if hwnd:
+                self.stop.clear()
+            return hwnd
+
+
+def wake_loop(loop, args):
+    loop.controls.check()
+    if args.rounds or args.resume:
+        return loop.run(args.rounds, args.resume)
+    if loop.result():
+        loop.settlement()
+        loop.controls.click((323, 1312))
+        loop.controls.sleep(1)
+        loop.wait("离开上一局结算页", 30, lambda: not loop.result())
+    elif not V.start_button(loop.src, loop.ocr) and not V.card_count(loop.src, loop.ocr):
+        tasks = loop.read(V.BRONZE_TASKS).replace(",", "")
+        if "青铜" in tasks and ("2400" in tasks or V.bronze_reached("", tasks)):
+            return loop.run(0, True)
+    loop.run(0)
+
+
+def serve(args, keyboard):
+    keys = Hotkeys()
+    win = ctypes.windll.user32
+    win.GetForegroundWindow.restype = wintypes.HWND
+
+    def press(key):
+        if key == keyboard.Key.f10:
+            keys.cancel(bool(win.GetAsyncKeyState(0x11) & 0x8000) or bool(args.rounds or args.resume))
+        elif key == keyboard.Key.f8 and not keys.down:
+            hwnd = win.GetForegroundWindow()
+            pid = wintypes.DWORD()
+            win.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if hwnd and is_game(pid.value):
+                keys.wake(hwnd)
+
+    def release(key):
+        if key == keyboard.Key.f8:
+            keys.down = False
+
+    ocr = None
+    with keyboard.Listener(on_press=press, on_release=release):
+        while not keys.quit.is_set():
+            log.info("待命。游戏前台 F8 唤醒，F10 停止本轮，Ctrl+F10 退出程序。")
+            while not keys.start.wait(0.2):
+                pass
+            hwnd = keys.take()
+            if not hwnd:
+                continue
+            try:
+                with active_session():
+                    src = ScreenSource(args.monitor)
+                    try:
+                        if ocr is None:
+                            ocr = V.OCR()
+                        controls = GameControls(src, keys.stop)
+                        if controls.hwnd != hwnd:
+                            raise StopLoop("游戏窗口已更换，请重新按 F8")
+                        wake_loop(TalentLoop(src, ocr, controls, samples=args.samples), args)
+                    finally:
+                        src.sct.close()
+            except (StopLoop, FocusLost) as exc:
+                log.info("本轮停止。%s", exc or "唤醒时前台已变化")
+            except Exception:
+                log.exception("本轮异常，已停止操作")
+            if args.rounds or args.resume:
+                break
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=0, help="胜利局数，0 为持续循环")
@@ -397,27 +500,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
     from pynput import keyboard
-    src = ScreenSource(args.monitor)
-    ocr = V.OCR()
-    start, stop = threading.Event(), threading.Event()
-
-    def on_press(key):
-        if key == keyboard.Key.f10:
-            stop.set()
-            start.set()
-        elif key == keyboard.Key.f8:
-            start.set()
-
-    with keyboard.Listener(on_press=on_press):
-        page = "已驻扎的自定义炼狱局内" if args.resume else "已设好的单人自定义炼狱「开始游戏」页面"
-        log.info("请停在%s，按 F8 启动。F10 停止，切出暂停，切回自动继续。", page)
-        while not start.wait(0.2):
-            pass
-        if stop.is_set():
-            return
-        with active_session():
-            controls = GameControls(src, stop)
-            TalentLoop(src, ocr, controls, samples=args.samples).run(args.rounds, args.resume)
+    with active_session(resident=True):
+        serve(args, keyboard)
 
 
 if __name__ == "__main__":
