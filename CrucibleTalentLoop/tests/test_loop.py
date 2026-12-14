@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import vision as V
 from screen import ImageSource
-from talent_loop import TalentLoop, StopLoop, GameControls
+from talent_loop import TalentLoop, StopLoop, GameControls, FocusLost
 
 
 def load_frame(name):
@@ -181,6 +181,57 @@ class Flow(unittest.TestCase):
         with patch.object(self.loop, "result", return_value=True), self.assertRaises(StopLoop):
             self.loop.finish()
         self.assertEqual(self.game.events, [])
+
+    def test_focus_result(self):
+        # 游戏在后台结算，恢复时不再按 Esc，也不重复驻扎。
+        with patch.object(self.loop, "opening") as opening, patch.object(
+                self.loop, "result", side_effect=[FocusLost(), True, True, True]):
+            self.game.wait_foreground = lambda: self.game.sleep(900)
+            self.loop.run(1)
+        opening.assert_called_once()
+        self.assertEqual(self.game.events, [])
+        self.assertGreater(self.game.time, 900)
+
+    def test_focus_replay(self):
+        # 再玩一次已生效，切回时不向读条界面重复点击。
+        self.game.wait_foreground = lambda: None
+        def replay(pos):
+            self.game.events.append(pos)
+            raise FocusLost
+        self.game.click = replay
+        with patch.object(self.loop, "play") as play, patch.object(self.loop, "result", return_value=False):
+            self.loop.run(2)
+        self.assertEqual(play.call_count, 2)
+        self.assertEqual(self.game.events, [(323, 1312)])
+
+    def test_focus_stop(self):
+        import threading
+        self.game.stop = threading.Event()
+        self.game.stop.set()
+        with self.assertRaisesRegex(StopLoop, "F10"):
+            GameControls.wait_foreground(self.game)
+
+    def test_focus_return(self):
+        from unittest.mock import Mock
+        import ctypes
+        self.game.hwnd, self.game.pid = 2, 3
+        self.game.win = win = Mock()
+        self.game.stop = Mock()
+        self.game.stop.wait.return_value = False
+        win.GetForegroundWindow.side_effect = [1, 2, 1] + [2] * 6
+        win.IsIconic.return_value = False
+        def process(hwnd, pid):
+            ctypes.cast(pid, ctypes.POINTER(ctypes.wintypes.DWORD))[0] = 3
+        win.GetWindowThreadProcessId.side_effect = process
+        GameControls.wait_foreground(self.game)
+        self.assertEqual(self.game.stop.wait.call_count, 9)
+
+    def test_release_on_focus_loss(self):
+        events = []
+        self.game.press, self.game.release = events.append, events.append
+        with self.assertRaises(FocusLost), GameControls.held(self.game, self.game, "鼠标左键"):
+            raise FocusLost
+        self.assertEqual(events, ["鼠标左键", "鼠标左键"])
 
     def test_release_on_stop(self):
         events = []

@@ -19,6 +19,10 @@ class StopLoop(Exception):
     """无法确认下一步时停止，不靠延时盲点。"""
 
 
+class FocusLost(Exception):
+    """中断当前动作，先释放按键，恢复后重新识别。"""
+
+
 def is_game(pid):
     kernel = ctypes.windll.kernel32
     kernel.OpenProcess.restype = wintypes.HANDLE
@@ -38,6 +42,7 @@ class TalentLoop:
     def __init__(self, src, ocr, controls, clock=time.monotonic, samples=False):
         self.src, self.ocr, self.controls, self.clock = src, ocr, controls, clock
         self.samples = samples
+        self.stage = "开局"
 
     def sample(self, name):
         if self.samples:
@@ -59,6 +64,7 @@ class TalentLoop:
         while self.clock() < deadline:
             self.controls.check()
             found = detect()
+            self.controls.check()
             if found:
                 return found
             self.controls.sleep(interval)
@@ -68,14 +74,20 @@ class TalentLoop:
     def result(self):
         return V.result_score(self.src.grab(V.RESULT_BTN_SEARCH)) > 0.6
 
-    def opening(self):
+    def opening(self, recovering=False):
         # “再玩一次”后可能回大厅，也可能直接读条。每种开始按钮每局只点一次。
         clicked = set()
 
         def ready():
+            if recovering and self.result():
+                return "结算"
             count = V.card_count(self.src, self.ocr)
             if count:
                 return count
+            if recovering and self.stage == "选卡":
+                seconds = V.parse_timer(self.read(V.TIMER))
+                if seconds is not None:
+                    return "驻扎" if seconds <= 45 else "对局"
             pos = V.start_button(self.src, self.ocr)
             if pos:
                 side = "大厅" if pos[0] > V.BASE_W // 2 else "读条"
@@ -96,7 +108,12 @@ class TalentLoop:
             if seconds is not None and seconds <= 45:
                 return "局内"
 
+        if count in ("结算", "对局"):
+            return
         for _ in range(8):
+            if count == "驻扎":
+                break
+            self.stage = "选卡"
             log.info("选择开局单张增益" if count == 1 else "三选一，选中间的增益")
             self.sample("single" if count == 1 else "triple")
             if count == 3:
@@ -114,6 +131,7 @@ class TalentLoop:
         log.info("框选村民和侦察兵，右键驻扎到城镇中心")
         self.controls.drag(*V.UNIT_BOX)
         self.controls.click(V.TOWN_CENTER, right=True)
+        self.stage = "对局"
         self.controls.sleep(6)
         self.sample("garrison")
         log.info("城镇中心驻扎人数 %s", self.read(V.GARRISON) or "未识别，继续等青铜")
@@ -133,6 +151,7 @@ class TalentLoop:
                 return "青铜"
 
         if paused or self.wait("青铜 I（2400 分）", 480, target) == "青铜":
+            self.stage = "菜单"
             log.info("已识别青铜目标，核对暂停菜单")
             def end_visible():
                 return "结束游戏" in self.read(V.END_BUTTON)
@@ -145,10 +164,15 @@ class TalentLoop:
                     self.controls.escape()
             self.wait("结束游戏按钮", 10, end_visible)
             self.sample("menu")
+            self.stage = "确认"
             self.controls.click((1280, 884))
             self.wait("结束游戏确认框", 10, lambda: "结束游戏" in self.read(V.END_QUESTION))
             self.sample("confirm")
             self.controls.click(V.END_YES)
+        self.settlement()
+
+    def settlement(self):
+        self.stage = "结算"
         self.wait("结算画面", 90, self.result)
         # 按钮先于结算明细出现，给奖励动画和后台统计留足时间。
         self.controls.sleep(9)
@@ -156,28 +180,58 @@ class TalentLoop:
         if not self.result() or "胜利" not in self.read(V.RESULT_OUTCOME):
             raise StopLoop("结算未能确认胜利，已停止连开")
 
+    def play(self, resume, recovering):
+        self.controls.check()
+        if self.stage == "结算" or (recovering and self.result()):
+            return self.settlement()
+        if self.stage in ("菜单", "确认"):
+            # 仅在本局已确认青铜且点击过结束按钮后，才允许接手确认框。
+            if self.stage == "确认" and "结束游戏" in self.read(V.END_QUESTION):
+                self.controls.click(V.END_YES)
+                return self.settlement()
+            return self.finish("结束游戏" in self.read(V.END_BUTTON))
+        if self.stage == "对局":
+            return self.finish()
+        paused = False
+        if resume:
+            tasks = self.read(V.BRONZE_TASKS).replace(",", "")
+            if "青铜" not in tasks or ("2400" not in tasks and not V.bronze_reached("", tasks)):
+                raise StopLoop("当前没有识别到自定义青铜任务，不能中途接手")
+            paused = "结束游戏" in self.read(V.END_BUTTON)
+            if paused and not V.bronze_reached("", tasks):
+                raise StopLoop("请先继续游戏，再接手尚未达到青铜的对局")
+            log.info("从已驻扎的当前对局继续")
+        else:
+            self.opening(recovering)
+        self.stage = "对局"
+        self.finish(paused)
+
     def run(self, rounds, resume=False):
         done = 0
         while not rounds or done < rounds:
             log.info("第 %d 局", done + 1)
-            paused = False
-            if resume and done == 0:
-                tasks = self.read(V.BRONZE_TASKS).replace(",", "")
-                if "青铜" not in tasks or ("2400" not in tasks and not V.bronze_reached("", tasks)):
-                    raise StopLoop("当前没有识别到自定义青铜任务，不能中途接手")
-                paused = "结束游戏" in self.read(V.END_BUTTON)
-                if paused and not V.bronze_reached("", tasks):
-                    raise StopLoop("请先继续游戏，再接手尚未达到青铜的对局")
-                log.info("从已驻扎的当前对局继续")
-            else:
-                self.opening()
-            self.finish(paused)
+            self.stage = "开局"
+            recovering = False
+            while True:
+                try:
+                    if self.stage != "再玩一次":
+                        self.play(resume and done == 0, recovering)
+                        if done + 1 == rounds:
+                            break
+                        self.stage = "再玩一次"
+                        recovering = False
+                    if not recovering or self.result():
+                        if recovering and "胜利" not in self.read(V.RESULT_OUTCOME):
+                            raise StopLoop("恢复后未确认胜利")
+                        self.controls.click((323, 1312))
+                        self.controls.sleep(1)
+                        self.wait("离开上一局结算页", 30, lambda: not self.result())
+                    break
+                except FocusLost:
+                    self.controls.wait_foreground()
+                    recovering = True
             done += 1
             log.info("已完成 %d 局", done)
-            if done != rounds:
-                self.controls.click((323, 1312))
-                self.controls.sleep(1)
-                self.wait("离开上一局结算页", 30, lambda: not self.result())
 
 
 @contextmanager
@@ -197,7 +251,7 @@ def active_session():
 
 
 class GameControls:
-    """仅在启动时绑定的游戏窗口中发送输入。切走或按 F10 立即停止。"""
+    """仅在启动时绑定的游戏窗口中发送输入。切走暂停，F10 停止。"""
     def __init__(self, src, stop):
         from pynput import keyboard, mouse
         self.src, self.stop = src, stop
@@ -211,13 +265,30 @@ class GameControls:
         self.win.GetWindowThreadProcessId(self.hwnd, ctypes.byref(pid))
         if not self.hwnd or not is_game(pid.value):
             raise StopLoop("请切到帝国时代4再按 F8")
-        self.check()
+        self.pid = pid.value
+
+    def wait_foreground(self):
+        log.info("游戏离开前台，暂停操作。切回原窗口自动继续，F10 停止")
+        stable = 0
+        while not self.stop.wait(0.1):
+            pid = wintypes.DWORD()
+            self.win.GetWindowThreadProcessId(self.hwnd, ctypes.byref(pid))
+            if pid.value != self.pid:
+                raise StopLoop("原游戏窗口已关闭或更换")
+            if self.win.GetForegroundWindow() != self.hwnd or self.win.IsIconic(self.hwnd):
+                stable = 0
+                continue
+            stable += 1
+            if stable >= 6:
+                log.info("游戏恢复前台，重新识别当前画面")
+                return
+        raise StopLoop("已按 F10 停止")
 
     def check(self):
         if self.stop.is_set():
             raise StopLoop("已按 F10 停止")
-        if self.hwnd != self.win.GetForegroundWindow():
-            raise StopLoop("游戏已离开前台")
+        if self.hwnd != self.win.GetForegroundWindow() or self.win.IsIconic(self.hwnd):
+            raise FocusLost
         origin, rect = wintypes.POINT(), wintypes.RECT()
         m = self.src.mon
         if (not self.win.ClientToScreen(self.hwnd, ctypes.byref(origin))
@@ -298,7 +369,7 @@ def main():
 
     with keyboard.Listener(on_press=on_press):
         page = "已驻扎的自定义炼狱局内" if args.resume else "已设好的单人自定义炼狱「开始游戏」页面"
-        log.info("请停在%s，按 F8 启动。F10 停止，切出游戏也会停止。", page)
+        log.info("请停在%s，按 F8 启动。F10 停止，切出暂停，切回自动继续。", page)
         while not start.wait(0.2):
             pass
         if stop.is_set():
