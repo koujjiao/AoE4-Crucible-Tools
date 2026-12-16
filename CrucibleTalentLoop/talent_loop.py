@@ -46,6 +46,7 @@ class TalentLoop:
     def __init__(self, src, ocr, controls, clock=time.monotonic, samples=False):
         self.src, self.ocr, self.controls, self.clock = src, ocr, controls, clock
         self.samples = samples
+        self.extra = 0
         self.result_since = None
         self.continuous = False
         self.stage = "开局"
@@ -92,6 +93,8 @@ class TalentLoop:
             if count:
                 return count
             if recovering and self.stage == "选卡":
+                if self.extra or V.title_score(self.src.grab(V.TITLE_SEARCH)) > 0.3:
+                    return None
                 seconds = V.parse_timer(self.read(V.TIMER))
                 if seconds is not None:
                     return "驻扎" if seconds <= 45 else "对局"
@@ -108,33 +111,10 @@ class TalentLoop:
 
         count = self.wait("开始游戏、载入和开局增益", 180, ready)
 
-        def next_panel():
-            if V.title_score(self.src.grab(V.TITLE_SEARCH)) > 0.3:
-                return V.card_count(self.src, self.ocr)
-            seconds = V.parse_timer(self.read(V.TIMER))
-            if seconds is not None and seconds <= 45:
-                return "局内"
-
         if count in ("结算", "对局"):
             return
-        for _ in range(8):
-            if count == "驻扎":
-                break
-            self.stage = "选卡"
-            log.info("选择开局单张增益" if count == 1 else "三选一，选中间的增益")
-            self.sample("single" if count == 1 else "triple")
-            if count == 3:
-                # 让同时运行的统计程序有机会抓到稳定的三张卡，复核后再点。
-                self.controls.sleep(0.75)
-                if V.card_count(self.src, self.ocr) != 3:
-                    raise StopLoop("三选一面板已变化")
-            self.controls.click((1280, 825))
-            self.controls.sleep(0.9)
-            count = self.wait("下一组增益或开局计时器", 15, next_panel)
-            if count == "局内":
-                break
-        else:
-            raise StopLoop("开局增益面板持续未关闭")
+        if count != "驻扎":
+            self.choose_cards(count)
         log.info("框选村民和侦察兵，右键驻扎到城镇中心")
         self.controls.drag(*V.UNIT_BOX)
         self.controls.click(V.TOWN_CENTER, right=True)
@@ -143,12 +123,54 @@ class TalentLoop:
         self.sample("garrison")
         log.info("城镇中心驻扎人数 %s", self.read(V.GARRISON) or "未识别，继续等青铜")
 
+    def choose_cards(self, count):
+        """每次只点击已确认的面板，追加选择之间可能短暂露出计时器。"""
+        def next_panel():
+            if V.title_score(self.src.grab(V.TITLE_SEARCH)) > 0.3:
+                return V.card_count(self.src, self.ocr)
+            if self.extra and self.clock() - clicked_at < 7:
+                return None
+            seconds = V.parse_timer(self.read(V.TIMER))
+            if seconds is not None and seconds <= 45:
+                self.controls.sleep(0.55)
+                if V.title_score(self.src.grab(V.TITLE_SEARCH)) <= 0.3:
+                    return "局内"
+
+        self.stage = "选卡"
+        for _ in range(16):
+            self.sample("single" if count == 1 else "triple")
+            if count == 3:
+                self.controls.sleep(0.75)
+            x = V.pick_x(self.src, count)
+            bonus = V.grants_choices(self.read((x-160, 690, x+160, 780)))
+            if V.card_count(self.src, self.ocr) != count or V.pick_x(self.src, count) != x:
+                count = self.wait("增益面板稳定", 10, lambda: V.card_count(self.src, self.ocr))
+                continue
+            log.info("选择%s，%s", "单张增益" if count == 1 else "三选一", {820:"左",1280:"中",1740:"右"}[x])
+            self.controls.click((x, 825))
+            self.extra = max(0, self.extra - 1) + (2 if bonus else 0)
+            if self.extra:
+                log.info("等待追加选择，预计剩余 %d 次", self.extra)
+            clicked_at = self.clock()
+            self.controls.sleep(0.9)
+            count = self.wait("下一组增益或开局计时器", 15, next_panel)
+            if count == "局内":
+                self.extra = 0
+                return
+        raise StopLoop("开局增益面板持续未关闭")
+
     def finish(self, paused=False):
         # 时钟只用来减少 OCR 频率。到点仍须看到青铜提示或下一档目标。
         def target():
             if self.result():
                 return "结算"
             seconds = V.parse_timer(self.read(V.TIMER))
+            if seconds is not None and seconds <= 45 and V.title_score(self.src.grab(V.TITLE_SEARCH)) > 0.6:
+                count = V.card_count(self.src, self.ocr)
+                if count:
+                    self.choose_cards(count)
+                    self.stage = "对局"
+                return None
             if seconds is None or seconds < 220:
                 self.controls.sleep(2)
                 return None
@@ -231,6 +253,7 @@ class TalentLoop:
         self.continuous = rounds == 0
         done = 0
         while not rounds or done < rounds:
+            self.extra = 0
             self.result_since = None
             log.info("第 %d 局", done + 1)
             self.stage = "开局"

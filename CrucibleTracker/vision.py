@@ -60,15 +60,21 @@ def title_score(title_img):
     return _match(gold_mask(title_img), _TITLE_TPL)
 
 
+def card_color(img):
+    """避开底部花纹和描述末行，悬停时仍能识别蓝卡和紫卡。"""
+    h, w = img.shape[:2]
+    patch = img[h//3:11*h//15, w//9:-w//9]
+    if not patch.size:
+        return None
+    c = patch.reshape(-1, 3).astype(np.float32)
+    b, g, r = c.mean(0)
+    if c.std(0).mean() >= 7 or not (30 < b < 85 and b - r > 12 and b - g > 9):
+        return None
+    return "紫" if r - g > 2 and b - g > 19 else "蓝"
+
+
 def cards_present(bodies):
-    """三张卡片的下半部分都是均匀的深蓝色。"""
-    for img in bodies:
-        c = img.reshape(-1, 3).astype(np.float32)
-        mean, std = c.mean(0), c.std(0).mean()
-        b, g, r = mean
-        if not (std < 10 and b < 80 and b - r > 12):
-            return False
-    return True
+    return all(card_color(img) for img in bodies)
 
 
 def result_score(btn_img):

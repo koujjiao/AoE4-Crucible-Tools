@@ -46,6 +46,17 @@ class Frames(unittest.TestCase):
             self.assertEqual(V.card_count(src, self.ocr), count)
             self.assertIsNone(V.start_button(src, self.ocr))
 
+    def test_purple_hover(self):
+        for name, slot, x in [("single", 1, 1280), ("restart_open", 0, 820),
+                              ("restart_open", 1, 1280), ("restart_open", 2, 1740)]:
+            src = self.frame(name)
+            left, top, right, bottom = V.CARD_BODY[slot]
+            src.img[top:bottom, left:right] = (63, 35, 41)
+            src.img[bottom-12:bottom, left:right] = (80, 180, 245)
+            n = V.card_count(src, self.ocr)
+            self.assertEqual(n, 1 if name == "single" else 3)
+            self.assertEqual(V.pick_x(src, n), x)
+
     def test_garrison(self):
         src = self.frame("garrison")
         self.assertIn("7/15", self.ocr.text(src.grab(V.GARRISON)))
@@ -127,9 +138,9 @@ class Flow(unittest.TestCase):
 
     def test_two_rounds(self):
         # 首局点两次开始、单卡接三选一。下一局直接进单卡，完成后停在结算页。
-        with patch.object(V, "card_count", side_effect=[0, 0, 1, 3, 3, 1]), \
+        with patch.object(V, "card_count", side_effect=[0, 0, 1, 1, 3, 3, 1, 1]), \
              patch.object(V, "start_button", side_effect=[(2266, 1156), (313, 928)]), \
-             patch.object(V, "title_score", side_effect=[1, 0, 0]), \
+             patch.object(V, "pick_x", return_value=1280), patch.object(V, "title_score", side_effect=[1, 0, 0, 0, 0]), \
              patch.object(self.loop, "result", side_effect=[False, True, True, False, False, True, True]), \
              patch.object(self.loop, "read", side_effect=lambda area: next(times) if area == V.TIMER else self.game.text(area)):
             times = iter(["00:02", "04:29", "00:03", "04:33"])
@@ -139,6 +150,24 @@ class Flow(unittest.TestCase):
                 ("左键", (1280, 884)), ("左键", V.END_YES)]
         self.assertEqual(self.game.events, [("左键", (2266, 1156)), ("左键", (313, 928)), pick, pick]
                          + tail + [("左键", (323, 1312)), pick] + tail)
+
+    def test_extra_two(self):
+        g = self.game
+        g.data[V.TIMER] = "00:01"
+        g.data[(1120, 690, 1440, 780)] = "立即获得 2 次增益选择。"
+        self.assertFalse(V.grants_choices("立即获得2个随机增益。"))
+        def click(pos):
+            FakeGame.click(g, pos)
+            g.data.pop((1120, 690, 1440, 780), None)
+        g.click = click
+        def title(_):
+            return float((len(g.events) == 1 and g.time >= 3) or
+                         (len(g.events) == 2 and g.time >= 6))
+        with patch.object(V, "title_score", side_effect=title), patch.object(V, "pick_x", return_value=1280), \
+                patch.object(V, "card_count", return_value=3):
+            self.loop.choose_cards(1)
+        self.assertEqual(g.events, [("左键", (1280, 825))] * 3)
+        self.assertEqual(self.loop.extra, 0)
 
     def test_no_medal(self):
         self.game.data[V.BRONZE_NOTICE] = ""
