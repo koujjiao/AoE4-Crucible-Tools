@@ -141,13 +141,12 @@ class TalentLoop:
             self.sample("single" if count == 1 else "triple")
             if count == 3:
                 self.controls.sleep(0.75)
-            x = V.pick_x(self.src, count)
-            bonus = V.grants_choices(self.read((x-160, 690, x+160, 780)))
-            if V.card_count(self.src, self.ocr) != count or V.pick_x(self.src, count) != x:
+            bonus = V.grants_choices(self.read((1120, 690, 1440, 780)))
+            if V.card_count(self.src, self.ocr) != count:
                 count = self.wait("增益面板稳定", 10, lambda: V.card_count(self.src, self.ocr))
                 continue
-            log.info("选择%s，%s", "单张增益" if count == 1 else "三选一", {820:"左",1280:"中",1740:"右"}[x])
-            self.controls.click((x, 825))
+            log.info("选择单张增益" if count == 1 else "三选一，选中间的增益")
+            self.controls.click((1280, 825))
             self.extra = max(0, self.extra - 1) + (2 if bonus else 0)
             if self.extra:
                 log.info("等待追加选择，预计剩余 %d 次", self.extra)

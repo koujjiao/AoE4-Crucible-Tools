@@ -47,15 +47,35 @@ class Frames(unittest.TestCase):
             self.assertIsNone(V.start_button(src, self.ocr))
 
     def test_purple_hover(self):
-        for name, slot, x in [("single", 1, 1280), ("restart_open", 0, 820),
-                              ("restart_open", 1, 1280), ("restart_open", 2, 1740)]:
+        for name, slot in [("single", 1), ("restart_open", 0),
+                              ("restart_open", 1), ("restart_open", 2)]:
             src = self.frame(name)
             left, top, right, bottom = V.CARD_BODY[slot]
             src.img[top:bottom, left:right] = (63, 35, 41)
             src.img[bottom-12:bottom, left:right] = (80, 180, 245)
             n = V.card_count(src, self.ocr)
             self.assertEqual(n, 1 if name == "single" else 3)
-            self.assertEqual(V.pick_x(src, n), x)
+            if name == "single":
+                src.img[1075:1170, 1180:1380] = 0
+                self.assertEqual(V.card_count(src, self.ocr), 1)
+                src.img[585:655, 1118:1445] = 0
+                self.assertEqual(V.card_count(src, self.ocr), 0)
+
+    def test_single_purple_then_two_groups(self):
+        src, g = self.frame("single"), FakeGame()
+        src.img[850:1000, 1140:1420] = (63, 35, 41)
+        panels = iter(["restart_open", "restart_open", "garrison"])
+        def click(pos, right=False):
+            FakeGame.click(g, pos, right)
+            if not right:
+                src.set(self.frame(next(panels)).img)
+                src.img[850:1000, 680:960] = (56, 32, 36)
+        g.click = click
+        loop = TalentLoop(src, self.ocr, g, lambda: g.time)
+        with patch.object(V, "grants_choices", side_effect=[True, False, False]):
+            loop.opening()
+        self.assertEqual(g.events, [("左键", (1280, 825))] * 3 +
+                         [("框选", *V.UNIT_BOX), ("右键", V.TOWN_CENTER)])
 
     def test_garrison(self):
         src = self.frame("garrison")
@@ -140,7 +160,7 @@ class Flow(unittest.TestCase):
         # 首局点两次开始、单卡接三选一。下一局直接进单卡，完成后停在结算页。
         with patch.object(V, "card_count", side_effect=[0, 0, 1, 1, 3, 3, 1, 1]), \
              patch.object(V, "start_button", side_effect=[(2266, 1156), (313, 928)]), \
-             patch.object(V, "pick_x", return_value=1280), patch.object(V, "title_score", side_effect=[1, 0, 0, 0, 0]), \
+             patch.object(V, "title_score", side_effect=[1, 0, 0, 0, 0]), \
              patch.object(self.loop, "result", side_effect=[False, True, True, False, False, True, True]), \
              patch.object(self.loop, "read", side_effect=lambda area: next(times) if area == V.TIMER else self.game.text(area)):
             times = iter(["00:02", "04:29", "00:03", "04:33"])
@@ -163,7 +183,7 @@ class Flow(unittest.TestCase):
         def title(_):
             return float((len(g.events) == 1 and g.time >= 3) or
                          (len(g.events) == 2 and g.time >= 6))
-        with patch.object(V, "title_score", side_effect=title), patch.object(V, "pick_x", return_value=1280), \
+        with patch.object(V, "title_score", side_effect=title), \
                 patch.object(V, "card_count", return_value=3):
             self.loop.choose_cards(1)
         self.assertEqual(g.events, [("左键", (1280, 825))] * 3)

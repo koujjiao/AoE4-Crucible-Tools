@@ -104,15 +104,14 @@ def card_count(src, ocr):
         return 0
     if all(present):
         return 3
-    return int("选择稍后" in clean_name(ocr.text(src.grab((1180, 1075, 1380, 1170)))))
-
-
-def pick_x(src, count):
-    if count == 3:
-        for i in (1, 0, 2):
-            if card_color(src.grab(CARD_BODY[i])) == "紫":
-                return (820, 1280, 1740)[i]
-    return 1280
+    if "选择稍后" in clean_name(ocr.text(src.grab((1180, 1075, 1380, 1170)))):
+        return 1
+    # 紫卡悬停时按钮可能读不清，保留标题、布局和开局计时器三重检查。
+    if card_color(src.grab(CARD_BODY[1])) == "紫":
+        name = clean_name(ocr.text(src.grab((1118, 585, 1445, 655))))
+        if re.search(r"[一-鿿]{2}", name):
+            return 1
+    return 0
 
 
 def grants_choices(text):
