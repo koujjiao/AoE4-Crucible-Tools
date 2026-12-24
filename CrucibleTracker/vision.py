@@ -154,7 +154,7 @@ class OCR:
 
 
 def prep_name(img):
-    """增益名 OCR 前处理：取红色通道（金字在红色通道最亮、蓝底最暗）拉伸反色成白底黑字，四周留白。
+    """增益名、计时器和结算时长共用。取红色通道，将暗底亮字拉伸反色成白底黑字，四周留白。
     直接识别彩色图会漏字/错字（“唯一幸存者”→“幸存者”、“温顺者”→“显顺者”），这样处理后实测全对。"""
     r = cv2.normalize(img[..., 2], None, 0, 255, cv2.NORM_MINMAX)
     # 留白 40：20 时“一批石料”的“一”（只有一横）会被漏掉；放大或加粗反而更差
@@ -194,8 +194,8 @@ def parse_result_time(s):
     if not s:
         return None
     nums = [int(x) for x in re.findall(r"\d+", s)]
-    if not nums:
-        return None
+    if not nums or re.fullmatch(r"\s*\d+\s*", s):
+        return None  # 只有一个裸数字，无法判断是秒数、漏字的分钟数还是分数，继续等结算
     if "秒" not in s and "时" not in s and (nums[0] >= 1000 or (len(nums) > 1 and (nums[0] >= 100 or nums[1] >= 60))):
         return None  # 四位得分或分数被拆成两段，不能把它当时长
     if "时" in s and len(nums) >= 3:
@@ -204,4 +204,4 @@ def parse_result_time(s):
         return nums[0] * 60 + nums[1]
     if "分" in s:
         return nums[0] * 60
-    return nums[0]  # 只有一个数字（"42 秒"，秒字可能被认错）
+    return nums[0]  # 如“42 秒”，秒字也可能被认成其他符号

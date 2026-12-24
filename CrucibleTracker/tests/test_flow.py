@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 from pathlib import Path
+from unittest.mock import patch
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -15,7 +16,7 @@ sys.path.insert(0, ROOT)
 
 import vision as V  # noqa: E402
 from store import Store  # noqa: E402
-from tracker import ImageSource, Tracker  # noqa: E402
+from tracker import Group, ImageSource, Tracker  # noqa: E402
 
 
 def load_frame(name):
@@ -268,7 +269,6 @@ def test_custom_score_not_duration():
 
 def test_panel_input_window():
     """上一画面的点击、悬停不能算作当前组。稳定之前点卡仍有效。"""
-    from tracker import Group
     s = Sim()
     for clicked in (False, True):
         group = Group(None, (6, 0), 1001.3, visible_since=1001.0)
@@ -281,8 +281,89 @@ def test_panel_input_window():
         assert (group.status, group.slot) == (("chosen", 2) if clicked else ("deferred", None))
 
 
+def sample_timer(s, elapsed, text, second=None):
+    s.clock.t += elapsed
+    s.src.set(IMG["ingame"])
+    with patch.object(s.tr.ocr, "text", side_effect=[text, text if second is None else second]):
+        s.tr._read_timer(s.clock.t)
+
+
+def test_long_game_not_split():
+    """实测曾把 20:27 后的时钟读成 00:33，随后 30:00 和 40:00 都进不了同一局。"""
+    s = Sim()
+    s.tr._start_run()
+    rid = s.tr.run_id
+    cards = [("甲", ""), ("乙", ""), ("丙", "")]
+    s.tr._finalize(Group(A, (6, 3), s.clock.t), cards, "20:00")
+    sample_timer(s, 27, "20:27")
+    sample_timer(s, 6, "00:33")
+    sample_timer(s, 5, "00:38")
+    sample_timer(s, 5, "19:43")  # 轻微倒退同样不能污染下一次读数的基准
+    assert s.tr.run_id == rid and s.tr.timer_last_ok == (1027, 1227)
+    sample_timer(s, 5, "20:48")
+    assert s.tr.timer_max == 1248
+    # 真实选卡计时器和结算金字样本，未采集整张画面。
+    long_time = load_frame("long_time")
+    s.clock.t = 1600
+    t = s.tr.ocr.text(s.tr._crop(long_time, V.TIMER))
+    s.tr._finalize(Group(A, (6, 4), s.clock.t), [("丁", ""), *cards[1:]], t)
+    s.clock.t += 600
+    s.src.set(load_frame("timer_dim"))
+    s.tr._read_timer(s.clock.t)
+    assert s.tr.timer_max == 2400
+    sample_timer(s, 300, "45:00")
+    result = IMG["result"].copy()
+    x, y, x1, y1 = V.RESULT_TIME
+    result[y:y1, x:x1] = long_time[y:y1, x:x1]
+    s.play(result, 3)
+    run, = s.data()["runs"]
+    assert run["id"] == rid and run["duration_source"] == "result" and run["duration_s"] == 2702, run
+    assert [o["game_time_s"] for o in s.data()["offers"]] == [1200, 1800]
+
+
+def test_dim_timer_on_card():
+    s = Sim()
+    frame = A.copy()
+    x, y, x1, y1 = V.TIMER
+    frame[y:y1, x:x1] = load_frame("timer_dim")[y:y1, x:x1]
+    s.tr._submit(Group(frame, (6, 5), s.clock.t))
+    assert s.data()["offers"][0]["game_time_s"] == 2400
+
+
+def test_restart_requires_confirmation():
+    s = Sim()
+    s.tr._start_run()
+    sample_timer(s, 0, "20:00")
+    sample_timer(s, 5, "00:01")
+    sample_timer(s, 5, "20:10")
+    sample_timer(s, 5, "00:01", "20:15")  # 原图和反色结果不一致
+    sample_timer(s, 5, "00:06")
+    sample_timer(s, 5, "00:02")
+    sample_timer(s, 5, "00:02")  # 停在原位
+    sample_timer(s, 5, "", "00:07")  # 补读不能作为重开证据
+    sample_timer(s, 5, "00:07")
+    sample_timer(s, 5, "00:02")
+    sample_timer(s, 60, "00:07")  # 隔太久
+    assert s.tr.timer_max == 1210 and s.tr.run_id and not s.data()["runs"][0]["ended_at"]
+    sample_timer(s, 5, "00:01")
+    sample_timer(s, 5, "00:06")
+    assert s.tr.timer_max == 6 and s.tr.run_id is None and s.tr.pending_start
+    run, = s.data()["runs"]
+    assert run["duration_s"] == 1210 and run["note"] == "restart"
+
+
+def test_result_without_units():
+    assert V.parse_result_time(" 45 ") is None
+    s = Sim()
+    s.tr._start_run()
+    sample_timer(s, 0, "45:01")
+    s.tr.result_best = dict(mode="标准", outcome="胜利", medal="金牌", tstr="45")
+    assert s.tr._on_result(force=True, read=False)
+    run, = s.data()["runs"]
+    assert (run["duration_s"], run["duration_source"]) == (2701, "timer")
+
+
 def test_card_timer_jump():
-    from tracker import Group
     s = Sim()
     s.tr._start_run()
     s.tr.timer_last_ok, s.tr.timer_max = (1000, 10), 10
@@ -297,7 +378,6 @@ def test_talent_popup_guard():
         return
     import ctypes
     import uuid
-    from unittest.mock import patch
     name = "Local\\CrucibleTest" + uuid.uuid4().hex
     kernel = ctypes.windll.kernel32
     kernel.CreateMutexW.restype = ctypes.c_void_p
@@ -378,13 +458,13 @@ def test_empty_run_discarded():
 
 
 def test_other_modes():
-    from unittest.mock import patch
     s = Sim()
-    for seconds in (0, 2700, 1, 1800):
-        s.clock.t += seconds + s.tr.TIMER_EVERY
+    # 即使未确认模式，计时器也必须在近零后继续走秒才切换时间线。
+    for elapsed, seconds, expected in ((0, 0, 0), (2700, 2700, 2700), (5, 1, 2700), (5, 6, 6), (1800, 1800, 1800)):
+        s.clock.t += elapsed
         with patch.object(V, "parse_timer", return_value=seconds):
             s.play(IMG["ingame"], 1)
-        assert s.tr.timer_max == seconds
+        assert s.tr.timer_max == expected, (seconds, s.tr.timer_max)
         assert not s.data()["runs"] and not s.popups
     s.tr.result_best = dict(outcome="胜利", mode="标准", tstr="30 分 00 秒")
     assert s.tr._on_result(force=True, read=False)

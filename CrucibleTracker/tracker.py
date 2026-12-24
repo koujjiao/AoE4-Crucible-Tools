@@ -168,6 +168,7 @@ class Tracker:
         self.seq = 0
         self.timer_max = 0
         self.timer_last_ok = None  # (墙钟, 值)
+        self.restart_sample = None  # 疑似归零的首次采样，下一次走秒正常才确认
         self.last_timer_seen = None
         self.summary_popped = False
         self.run_chosen = False    # 这局有没有选过增益（重开检测用）
@@ -191,6 +192,7 @@ class Tracker:
         if not fg:
             # 切走期间整个状态冻结：不判面板关闭、不读计时器、不算超时；切回来接着来
             self.invisible_since = None
+            self.restart_sample = None
             return 0.5
         visible = self._panel_visible()
         if visible:
@@ -299,7 +301,11 @@ class Tracker:
             name = V.clean_name(self.ocr.text(V.prep_name(self._crop(frame, nb))))
             desc = self.ocr.text(self._crop(frame, db))
             cards.append((name, desc))
-        return cards, self.ocr.text(self._crop(frame, V.TIMER))
+        timer = self._crop(frame, V.TIMER)
+        text = self.ocr.text(timer)
+        if V.parse_timer(text) is None:
+            text = self.ocr.text(V.prep_name(timer))
+        return cards, text
 
     def _submit(self, g):
         if self.pool is None:
@@ -325,13 +331,9 @@ class Tracker:
                 self.cur_offer = None
             return
         gt = V.parse_timer(timer_text)
-        if gt is not None and not self._plausible_timer(now, gt):
+        # 选卡截图也可能漏掉分钟十位。它可以校准时间，但不单独触发重开。
+        if gt is not None and not self._accept_timer(now, gt):
             gt = None
-        if gt is not None:
-            self.last_timer_seen = now
-            if self.timer_last_ok is None or gt >= self.timer_last_ok[1]:
-                self.timer_last_ok = (now, gt)
-                self.timer_max = max(self.timer_max, gt)
         if self.run_id is None:
             self._start_run(joined_late=(gt or 0) > 90)
         names = [self.store.canonical(n, d) for n, d in cards]
@@ -424,30 +426,68 @@ class Tracker:
         log.info("  → %s", label)
 
     # ---- 计时器 / 开局 / 结算 ----
-    def _plausible_timer(self, now, value):
-        if self.timer_last_ok is None:
+    def _accept_timer(self, now, value):
+        """周期采样和选卡共用同一条时间线。误读不能拉低基准，否则后续正确读数都会被当成跳变。"""
+        if value < self.timer_max:
+            return False
+        if self.timer_last_ok is not None:
+            last_time, last_value = self.timer_last_ok
+            if value > last_value + (now - last_time) + 20:
+                return False
+        self.restart_sample = None
+        self.last_timer_seen = now
+        self.timer_last_ok = (now, value)
+        self.timer_max = value
+        return True
+
+    def _confirm_restart(self, now, value, img):
+        """只用相邻两次周期采样判断归零。暂停时钟、漏读分钟和单帧倒退都不足以拆局。"""
+        previous, self.restart_sample = self.restart_sample, None
+        if self.timer_max < 15:
+            return False
+        advancing = False
+        if previous is not None:
+            t, start = previous
+            elapsed = now - t
+            # 允许读秒取整、截屏和调度误差，不跨长时间遮挡拼接两个读数。
+            advancing = (self.TIMER_EVERY <= elapsed <= 2 * self.TIMER_EVERY
+                         and abs((value - start) - elapsed) <= 2)
+        if value > 5 and not advancing:
+            return False
+        # 两帧各用反色留白再读一次。只有原图和处理后的数字一致，才采信这次归零。
+        if V.parse_timer(self.ocr.text(V.prep_name(img))) != value:
+            return False
+        if advancing:
             return True
-        last_time, last_value = self.timer_last_ok
-        return value <= last_value + (now - last_time) + 20
+        self.restart_sample = (now, value)
+        return False
 
     def _read_timer(self, now):
-        v = V.parse_timer(self.ocr.text(self.src.grab(V.TIMER)))
+        if self.result_shown:
+            self.restart_sample = None
+            return
+        img = self.src.grab(V.TIMER)
+        v = V.parse_timer(self.ocr.text(img))
         if v is None:
+            self.restart_sample = None
+            if self.run_id is not None:
+                # 只补读已确认的对局。仅反色能读出的时间可以向前校准，不能作为重开证据。
+                retry = V.parse_timer(self.ocr.text(V.prep_name(img)))
+                if retry is not None:
+                    self._accept_timer(now, retry)
             return
-        if self.run_id is None and self.result_shown:
-            return
-        if (self.timer_max > 60 and v < self.timer_max - 60) or (self.timer_max >= 15 and v <= 5):
-            # 计时器大幅倒退，或者打了一会儿又回到 0 附近（开局没多久就重开）
-            log.info("计时器归零但没看到结算画面，上一局按计时器结束")
+        self.last_timer_seen = now
+        if v < self.timer_max:
+            if not self._confirm_restart(now, v, img):
+                log.debug("忽略计时器倒退 %s → %s", fmt(self.timer_max), fmt(v))
+                return
+            log.info("计时器从 %s 归零并恢复走秒，确认重开", fmt(self.timer_max))
             self._finish_by_timer("restart")
+        if not self._accept_timer(now, v):
+            self.restart_sample = None
+            return
         if self.run_id is None and self.pending_start is None:
             self.pending_start = (time.time(), v > 90)
-        self.last_timer_seen = now
-        # 过滤明显认错的读数：增长不能比墙钟快太多
-        if not self._plausible_timer(now, v):
-            return
-        self.timer_last_ok = (now, v)
-        self.timer_max = max(self.timer_max, v)
 
     def _start_run(self, joined_late=False):
         civ, mission = self.read_ini()
@@ -494,13 +534,20 @@ class Tracker:
             cur = {
                 "outcome": self.ocr.text(self._crop(f, V.RESULT_OUTCOME)),
                 "medal": self.ocr.text(self._crop(f, V.RESULT_MEDAL)),
-                "tstr": self.ocr.text(self._crop(f, V.RESULT_TIME), sep=" "),
                 "diff": "".join(x for x in self.ocr.lines(self._crop(f, V.RESULT_DIFF)) if "难度" not in x),
                 "mode": mission_lines[0] if len(mission_lines) > 1 else "",
                 "mission": mission_lines[-1] if mission_lines else "",
             }
-            if not V.score_result(cur["mode"], cur["medal"]) and V.parse_result_time(cur["tstr"]) is None:
-                cur["tstr"] = ""
+            time_img = self._crop(f, V.RESULT_TIME)
+            if V.score_result(cur["mode"], cur["medal"]):
+                cur["tstr"] = self.ocr.text(time_img, sep=" ")
+            else:
+                # 直接识别金字常把“45 分 2 秒”读成“45”。先提取亮字，再尝试原图。
+                for img in (V.prep_name(time_img), time_img):
+                    text = self.ocr.text(img, sep=" ")
+                    if V.parse_result_time(text) is not None:
+                        cur["tstr"] = text
+                        break
             for k, v in cur.items():   # 每一项保留读到过的非空值
                 if v:
                     best[k] = v
