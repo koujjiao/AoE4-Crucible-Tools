@@ -160,6 +160,7 @@ class Tracker:
 
     def _reset_run(self):
         self.run_id = None
+        self.pending_start = None  # 通用计时器只暂存首次时间和是否中途加入，等炼狱画面确认
         self.run_offers = {}       # frozenset(增益名) -> offer_id
         self.offer_status = {}     # offer_id -> status
         self.cur_offer = None      # 当前显示的那组（Group）
@@ -222,10 +223,14 @@ class Tracker:
             self.next_timer = now + self.TIMER_EVERY
             self._read_timer(now)
 
+        # 单张开局增益也能确认模式，不要求识别到完整三选一。
+        if visible and self.run_id is None and V.cards_present([self.src.grab(V.CARD_BODY[1])]):
+            self._start_run()
+
         if self.run_id and not self.summary_popped and self.timer_max >= self.SUMMARY_AT:
             self._pop_summary(f"—— 已到 {fmt(self.timer_max)}")
 
-        if self.run_id and self.last_timer_seen and now - self.last_timer_seen > self.NO_TIMER_TIMEOUT:
+        if self.last_timer_seen is not None and now - self.last_timer_seen > self.NO_TIMER_TIMEOUT:
             log.info("长时间没看到计时器，按计时器结束本局")
             self._drain(wait=True)
             self._finish_by_timer("timeout")
@@ -429,16 +434,15 @@ class Tracker:
         v = V.parse_timer(self.ocr.text(self.src.grab(V.TIMER)))
         if v is None:
             return
-        self.last_timer_seen = now
-        if self.run_id is None:
-            if self.result_shown:
-                return
-            self._start_run(joined_late=v > 90)
-        elif (self.timer_max > 60 and v < self.timer_max - 60) or (self.timer_max >= 15 and v <= 5):
+        if self.run_id is None and self.result_shown:
+            return
+        if (self.timer_max > 60 and v < self.timer_max - 60) or (self.timer_max >= 15 and v <= 5):
             # 计时器大幅倒退，或者打了一会儿又回到 0 附近（开局没多久就重开）
             log.info("计时器归零但没看到结算画面，上一局按计时器结束")
             self._finish_by_timer("restart")
-            self._start_run(joined_late=v > 90)
+        if self.run_id is None and self.pending_start is None:
+            self.pending_start = (time.time(), v > 90)
+        self.last_timer_seen = now
         # 过滤明显认错的读数：增长不能比墙钟快太多
         if not self._plausible_timer(now, v):
             return
@@ -451,12 +455,19 @@ class Tracker:
             ver = self.game_version()
         except Exception:
             ver = None
-        self.run_id = self.store.new_run(civ, mission, joined_late, ver)
+        started_at = None
+        if self.pending_start is not None:
+            started_at, joined_late = self.pending_start
+            self.pending_start = None
+        self.run_id = self.store.new_run(civ, mission, joined_late, ver, started_at=started_at)
         self.run_joined_late = joined_late
         self.last_timer_seen = self.clock()
         log.info("===== 新的一局（#%d）%s =====", self.run_id, "（中途开始记录）" if joined_late else "")
 
     def _finish_by_timer(self, note):
+        if self.run_id is None:
+            self._reset_run()
+            return
         # 没看到结算、计时器还不到 1 分钟就结束的局直接丢掉：开了马上退、关游戏、开局选完增益就重开等。
         # 重开后游戏常常给一模一样的开局三选一，留着会重复计数
         # 中途才开始记录、又没看到结算的局：开头结尾都缺，也不保存
@@ -474,7 +485,7 @@ class Tracker:
     def _on_result(self, force=False, read=True):
         """读结算画面。内容出齐（胜负 + 奖牌 + 时长）或 force 时入库并返回 True，否则返回 False 等下次重读。"""
         self._drain(wait=True)
-        if self.run_id is None:
+        if self.run_id is None and self.pending_start is None:
             return True
         best = self.result_best
         if read:
@@ -499,6 +510,14 @@ class Tracker:
             return False
         g = lambda k: best.get(k, "")
         outcome, medal, tstr, diff, mode, mission = (g(k) for k in ("outcome", "medal", "tstr", "diff", "mode", "mission"))
+        if self.run_id is None:
+            # 漏看增益时，要求“再玩一次”之外还有炼狱结算的模式和奖牌。
+            if mode.strip() not in ("标准", "自定义") or not medal.strip().startswith(
+                    ("无奖牌", "铜牌", "银牌", "金牌", "青铜", "白银", "黄金")):
+                if force:
+                    self._reset_run()
+                return force
+            self._start_run()
         f = best.get("frame")
         # 自定义结算在存活时间的位置显示得分，OCR 可能把“3033 分”拆成“303 033”。
         dur = None if V.score_result(mode, medal) else V.parse_result_time(tstr)
@@ -543,8 +562,7 @@ class Tracker:
         self._drain(wait=True)
         if self.pool:
             self.pool.shutdown()
-        if self.run_id:
-            self._finish_by_timer("program_exit")
+        self._finish_by_timer("program_exit")
 
 
 def fmt(s):

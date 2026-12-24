@@ -351,8 +351,8 @@ def test_read_local_ini():
 def test_empty_run_discarded():
     """没看到结算、计时器不到 1 分钟就结束的局不保存（不管有没有三选一）；打过 1 分钟的照样保存。"""
     s = Sim()
-    s.play(IMG["ingame"], 3)                         # 看到计时器 → 开局
-    assert s.tr.run_id and s.tr.timer_max < 60, (s.tr.run_id, s.tr.timer_max)
+    s.play(IMG["ingame"], 3)                         # 只看到计时器，等确认模式
+    assert s.tr.run_id is None and s.tr.pending_start and s.tr.timer_max < 60, (s.tr.run_id, s.tr.timer_max)
     s.tr.shutdown()                                  # 关游戏
     assert s.data()["runs"] == [], s.data()["runs"]
 
@@ -375,6 +375,51 @@ def test_empty_run_discarded():
     s4.tr.timer_max = 600
     s4.tr.shutdown()
     assert s4.data()["runs"] == [], s4.data()["runs"]
+
+
+def test_other_modes():
+    from unittest.mock import patch
+    s = Sim()
+    for seconds in (0, 2700, 1, 1800):
+        s.clock.t += seconds + s.tr.TIMER_EVERY
+        with patch.object(V, "parse_timer", return_value=seconds):
+            s.play(IMG["ingame"], 1)
+        assert s.tr.timer_max == seconds
+        assert not s.data()["runs"] and not s.popups
+    s.tr.result_best = dict(outcome="胜利", mode="标准", tstr="30 分 00 秒")
+    assert s.tr._on_result(force=True, read=False)
+    assert not s.data()["runs"] and not s.popups and s.tr.pending_start is None
+    s.play(IMG["ingame"], 4)
+    s.tr.timer_max = 2700
+    s.tr.shutdown()
+    assert not s.data()["runs"] and not s.popups
+
+
+def test_single_and_result_only():
+    s = Sim()
+    s.play(load_frame("single"), 1.5)
+    s.tr.timer_max = 269
+    s.tr.shutdown()
+    assert len(s.data()["runs"]) == 1 and not s.data()["offers"]
+    for name in ("result", "custom_result"):
+        s = Sim()
+        s.play(IMG["ingame"], 3)
+        start, late = s.tr.pending_start
+        s.play(load_frame(name), 10)
+        run, = s.data()["runs"]
+        assert run["started_at"] == start and run["joined_late"] == late and run["ended_at"]
+
+
+def test_excluded_history():
+    s = Sim()
+    s.play(A, 1.5)
+    store = s.tr.store
+    before = store.export()
+    assert before["offers"] and before["appearances"]
+    store.db.execute("INSERT INTO excluded_runs VALUES (?, ?)", (s.tr.run_id, "其他模式"))
+    assert all(not store.export()[k] for k in ("runs", "offers", "appearances"))
+    store.db.rollback()
+    assert store.export() == before
 
 
 def test_menu_not_panel():

@@ -1,4 +1,4 @@
-"""SQLite 存储。每局都记下来，统计时只算时长达标（默认 ≥25 分钟）的局。"""
+"""SQLite 存储。只记录确认过的炼狱局，统计时只算时长达标（默认 ≥25 分钟）的局。"""
 import difflib
 import json
 import sqlite3
@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS runs (
   note TEXT,
   game_version TEXT            -- 帝国时代4 版本号（RelicCardinal.exe 的文件版本，如 17.1.12465.0）
 );
+CREATE TABLE IF NOT EXISTS excluded_runs (run_id INTEGER PRIMARY KEY, reason TEXT);
 CREATE TABLE IF NOT EXISTS offers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   run_id INTEGER, seq INTEGER, game_time_s INTEGER,
@@ -65,9 +66,9 @@ class Store:
         self.db.commit()
         return raw
 
-    def new_run(self, civ_key=None, mission_key=None, joined_late=False, game_version=None):
+    def new_run(self, civ_key=None, mission_key=None, joined_late=False, game_version=None, started_at=None):
         cur = self.db.execute("INSERT INTO runs(started_at, civ_key, mission_key, joined_late, game_version) "
-                              "VALUES (?,?,?,?,?)", (time.time(), civ_key, mission_key, int(joined_late), game_version))
+                              "VALUES (?,?,?,?,?)", (time.time() if started_at is None else started_at, civ_key, mission_key, int(joined_late), game_version))
         self.db.commit()
         return cur.lastrowid
 
@@ -130,9 +131,9 @@ class Store:
     def export(self):
         q = lambda sql: [dict(zip([c[0] for c in cur.description], row)) for cur in [self.db.execute(sql)] for row in cur.fetchall()]
         return {
-            "runs": q("SELECT * FROM runs ORDER BY id"),
-            "offers": q("SELECT * FROM offers ORDER BY id"),
-            "appearances": q("SELECT * FROM appearances ORDER BY id"),
+            "runs": q("SELECT * FROM runs WHERE id NOT IN (SELECT run_id FROM excluded_runs) ORDER BY id"),
+            "offers": q("SELECT * FROM offers WHERE run_id NOT IN (SELECT run_id FROM excluded_runs) ORDER BY id"),
+            "appearances": q("SELECT * FROM appearances WHERE run_id NOT IN (SELECT run_id FROM excluded_runs) ORDER BY id"),
             "boons": q("SELECT * FROM boons ORDER BY name"),
         }
 
